@@ -1,4 +1,25 @@
 # Internal Documentation Knowledge Base — AI-Powered Documentation Search
+> ### What this repository is
+>
+> An engineering write-up of a production RAG system built and run internally, not
+> the running code. The corpus is a company's internal product documentation and
+> the deployment sits behind their SSO, so neither can be published.
+>
+> File paths named below (`scripts/ingest.ts`, `scripts/backup-qdrant.ts` and the
+> rest) describe how that system is organised. They are not files in this
+> repository — do not look for them here.
+>
+> The numbers — 2,441 chunks, 4.96/5.00 across a 19-test eval, 100% in-module
+> precision after reranking — are measurements from that internal system. They are
+> reported here as results, not as something you can reproduce from this repo.
+>
+> What you can take from it: the architecture, the failure modes, and the
+> reasoning behind each decision, which is the part that transfers. For code you
+> can actually run, see
+> [spa-automation-toolkit](https://github.com/sayandip1987/spa-automation-toolkit),
+> [amazon-connect-flow-tools](https://github.com/sayandip1987/amazon-connect-flow-tools)
+> and [humanise-plugin](https://github.com/sayandip1987/humanise-plugin).
+
 
 An enterprise-grade, RAG-powered Q&A platform that enables instant natural-language search across the client's internal product documentation. Built end-to-end from content extraction to production deployment.
 
