@@ -40,10 +40,32 @@ touches.
 - Intent-aware retrieval. An LLM query router applies Qdrant metadata filters to scope the search to relevant modules, which removes cross-module noise
 - Two-stage ranking. Retrieve top-15 by vector similarity, then rerank with GPT-4o-mini on a 0 to 10 relevance scale. The final top-5 comes from the correct module
 - Clickable source citations. Every source badge links to the corresponding internal documentation page
-- 4.96/5.00 average quality score across 19 test cases covering accuracy, relevance, source citation, completeness, hallucination resistance and response time
-- 92% search accuracy across 12 sanity-check queries, and 100% of top-5 from the correct module on all in-domain queries after rerank
+- 4.96/5.00 across 19 test cases (scoring method not documented here), covering accuracy, relevance, source citation, completeness, hallucination resistance and response time
+- Correct on 11 of 12 sanity-check queries, and 100% of top-5 from the correct module on all in-domain queries after rerank
 - Declines out-of-scope questions rather than answering them. Noise queries score 0 to 1 on rerank against 7 to 10 for legitimate questions
 - Deployed on Netlify with JWT authentication and serverless API routes
+
+## What I'd do differently
+
+**Write the eval set before building the pipeline, not at Phase 4.** The 19-case harness arrived after the retrieval path already worked, which meant the cases were written around behaviour I could already see. Phase 7 then had to discover cross-module bleed by hand, from sanity checks, rather than from a failing case. An eval set written during the spec would have named "a Loans query must not return Account chunks" as a requirement, and the module filter would have been in the first build instead of the third.
+
+**The reranker is an LLM-as-judge, and it works because the question is narrow.** GPT-4o-mini is asked one bounded thing, how relevant is this passage to this question on a 0 to 10 scale, and it is reliable at that. It would not be reliable if asked for an overall answer-quality verdict, which is why the 6-dimension eval scores each dimension separately against a written rubric rather than asking for a single score. The same rule applies to the noise-rejection behaviour: 0 to 1 across all candidates is a judgement about passages, not a decision about the user.
+
+**Observability on retrieval was worth more than prompt work.** Every quality problem here turned out to be a retrieval problem. Making the top-K visible and looking at rerank-score distributions is what turned "the answers feel wrong" into "the right chunk was never in the context", which is a different and far more fixable bug.
+
+**No fine-tuning, and none needed.** Better chunking, a module filter and a reranker covered every failure mode encountered. All three are changeable in an afternoon; a training run is not, and it would have bought consistency of form rather than the correctness of retrieval that was actually missing.
+
+## Context engineering
+
+Retrieval quality and context quality are not the same problem. Retrieval decides what is available; context engineering decides what actually reaches the model, in what order, and with what around it. Most of the work in Phase 7 was the second one.
+
+**Chunk on the document's own structure, not on a character count.** Splitting by `##` and `###` headings means a chunk is a section, so it arrives with its own topic intact. Oversized sections split at paragraph boundaries with sentence-level overlap, so a rule that straddles a split is still recoverable from either side. Fixed-width chunking would have been faster to write and would have cut definitions in half.
+
+**Carry the heading trail as metadata, not as prose.** Each chunk stores its module, section heading and parent heading. That metadata does two jobs: it is what the module filter matches on, and it is what tells the model where a passage came from without spending context on a breadcrumb sentence.
+
+**Spend the window on precision, not volume.** Retrieval pulls top-15, and only 5 reach the generation call. Sending all 15 would use more of the window and measurably lower answer quality, because the ten weakest passages give the model plausible material to blend in. The reranker exists to make the context smaller, not larger, and that is the single change that moved in-module precision from 20 to 40% up to 100%.
+
+**Respect the hard limits deliberately.** A 30K-character cap per chunk keeps every embedding call inside OpenAI's 8192-token limit, and generation is capped at 1024 output tokens. Both are chosen rather than inherited, and a chunk that would breach the cap is split rather than truncated, because truncation silently loses the end of a section.
 
 ## Architecture
 
@@ -114,13 +136,13 @@ touches.
 
 **Phase 2, knowledge ingestion pipeline.** Built `scripts/ingest.ts` that reads markdown files, chunks them by `##` and `###` headings, splits oversized chunks at paragraph boundaries with sentence-level overlap, generates embeddings via OpenAI in batches of 20, and upserts to Qdrant with rich metadata (module, section heading, parent heading). Built `scripts/ingest-incremental.ts` that preserves existing Qdrant points so re-ingestion loses no data, detects already-ingested files by scanning Qdrant metadata, only embeds new files, handles files without paragraph breaks via single-newline fallback, and includes a 30K-character safety cap to stay within OpenAI's 8192-token embedding limit. Result: 2,441 chunks from 79 source documents across 13 modules.
 
-**Phase 3, RAG chat application.** Full-stack Next.js 14 application with: a RAG API route (intent-classify, embed, filtered vector retrieve, rerank, generate, with module filter and embedding running in parallel and fallback to unfiltered retrieval if the classifier is too restrictive); a PRD Analysis API route (multi-query RAG that accepts uploaded PRDs, uses GPT-4o to extract 6 to 10 targeted search queries, performs parallel vector searches, generates a structured platform-mapping report with services, APIs, events, configs, entities, integration touchpoints and coverage gaps); JWT authentication with server-side token verification on every API call; a chat interface with topic cards, popular searches, PRD upload CTA, recent question history sidebar, markdown rendering with clickable source badges; a PRD upload UI accepting `.txt`, `.md`, `.csv`, `.json`, `.pdf`; and a custom zero-dependency markdown renderer supporting code blocks, tables, nested lists, blockquotes and inline formatting.
+**Phase 3, RAG chat application.** Next.js 14 front end over two API routes. The chat route runs intent-classify, embed, filtered vector retrieve, rerank, generate, with the module filter and the embedding call in parallel and a fallback to unfiltered retrieval when the classifier is too restrictive. The PRD route is multi-query RAG: GPT-4o extracts 6 to 10 targeted search queries from an uploaded PRD, runs parallel vector searches, and returns a structured platform-mapping report. JWT tokens are verified server-side on every call.
 
 **Phase 4, testing and QA.** 48 test cases across functional (39), UI/UX (16), API/security (8). Executed 19 critical P0 tests, all passed. Quality evaluated across 6 dimensions: accuracy, relevance, source citation, completeness, hallucination resistance, response time. Tested the refusal guards with out-of-scope questions (cryptocurrency, competitor comparisons, nonexistent microservices), all correctly declined. Verified XSS safety, auth flow, session management and error handling.
 
-**Phase 5, production deployment.** Deployed to Netlify with serverless functions, all environment variables configured, auto-deploy from GitHub.
+**Phase 5, production deployment.** Netlify serverless functions, auto-deploy from GitHub.
 
-**Phase 6, user feedback loop.** Added a collapsible feedback form below each assistant response. User feedback is combined with the original Q&A context, embedded via OpenAI, and upserted into Qdrant as a "User Feedback" chunk. Future queries retrieve relevant feedback alongside the original KB chunks.
+**Phase 6, user feedback loop.** Feedback left on an answer is combined with the original Q&A context, embedded, and upserted into Qdrant as a "User Feedback" chunk, so later queries can retrieve it alongside the KB chunks.
 
 **Phase 7, retrieval quality hardening.** Initial sanity checks showed cross-module noise in the top-5, for example "loan APIs" returning unrelated account chunks. Three compounding improvements shipped with no data loss:
 
@@ -160,29 +182,9 @@ touches.
 | Qdrant chunks | 2,441 (incl. 30 legacy noise) | 2,413 (cleaned, indexed on `module` + `source_file`) |
 | Data safety posture | No snapshot before edits | Full JSON backup (points + vectors + payloads) before any destructive op |
 
-**Trade-off:** the pipeline prioritises answer correctness over speed, which is acceptable for a Q&A workload where a wrong answer costs far more than an extra 5 seconds. Both LLM calls use GPT-4o-mini to keep cost negligible.
+### Why ~633 ms became ~5,874 ms on purpose
 
-## Context engineering
-
-Retrieval quality and context quality are not the same problem. Retrieval decides what is available; context engineering decides what actually reaches the model, in what order, and with what around it. Most of the work in Phase 7 was the second one.
-
-**Chunk on the document's own structure, not on a character count.** Splitting by `##` and `###` headings means a chunk is a section, so it arrives with its own topic intact. Oversized sections split at paragraph boundaries with sentence-level overlap, so a rule that straddles a split is still recoverable from either side. Fixed-width chunking would have been faster to write and would have cut definitions in half.
-
-**Carry the heading trail as metadata, not as prose.** Each chunk stores its module, section heading and parent heading. That metadata does two jobs: it is what the module filter matches on, and it is what tells the model where a passage came from without spending context on a breadcrumb sentence.
-
-**Spend the window on precision, not volume.** Retrieval pulls top-15, and only 5 reach the generation call. Sending all 15 would use more of the window and measurably lower answer quality, because the ten weakest passages give the model plausible material to blend in. The reranker exists to make the context smaller, not larger, and that is the single change that moved in-module precision from 20 to 40% up to 100%.
-
-**Respect the hard limits deliberately.** A 30K-character cap per chunk keeps every embedding call inside OpenAI's 8192-token limit, and generation is capped at 1024 output tokens. Both are chosen rather than inherited, and a chunk that would breach the cap is split rather than truncated, because truncation silently loses the end of a section.
-
-## What I'd do differently
-
-**Write the eval set before building the pipeline, not at Phase 4.** The 19-case harness arrived after the retrieval path already worked, which meant the cases were written around behaviour I could already see. Phase 7 then had to discover cross-module bleed by hand, from sanity checks, rather than from a failing case. An eval set written during the spec would have named "a Loans query must not return Account chunks" as a requirement, and the module filter would have been in the first build instead of the third.
-
-**The reranker is an LLM-as-judge, and it works because the question is narrow.** GPT-4o-mini is asked one bounded thing, how relevant is this passage to this question on a 0 to 10 scale, and it is reliable at that. It would not be reliable if asked for an overall answer-quality verdict, which is why the 6-dimension eval scores each dimension separately against a written rubric rather than asking for a single score. The same rule applies to the noise-rejection behaviour: 0 to 1 across all candidates is a judgement about passages, not a decision about the user.
-
-**Observability on retrieval was worth more than prompt work.** Every quality problem here turned out to be a retrieval problem. Making the top-K visible and looking at rerank-score distributions is what turned "the answers feel wrong" into "the right chunk was never in the context", which is a different and far more fixable bug.
-
-**No fine-tuning, and none needed.** Better chunking, a module filter and a reranker covered every failure mode encountered. All three are changeable in an afternoon; a training run is not, and it would have bought consistency of form rather than the correctness of retrieval that was actually missing.
+The pipeline prioritises answer correctness over speed, which is acceptable for a Q&A workload where a wrong answer costs far more than an extra 5 seconds. Both LLM calls use GPT-4o-mini to keep cost negligible.
 
 ## Operational costs
 
